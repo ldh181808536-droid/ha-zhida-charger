@@ -43,6 +43,36 @@ SENSORS: tuple[ZhidaSensorDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda coordinator: coordinator.soc,
     ),
+    ZhidaSensorDescription(
+        key="share_status",
+        translation_key="share_status",
+        icon="mdi:share-variant",
+        value_fn=lambda coordinator: coordinator.share_status_name,
+    ),
+    ZhidaSensorDescription(
+        key="shared_month_energy",
+        translation_key="shared_month_energy",
+        icon="mdi:flash",
+        native_unit_of_measurement="kWh",
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=lambda coordinator: coordinator.shared_month_energy,
+    ),
+    ZhidaSensorDescription(
+        key="shared_month_fee",
+        translation_key="shared_month_fee",
+        icon="mdi:currency-cny",
+        native_unit_of_measurement="CNY",
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=lambda coordinator: coordinator.shared_month_fee,
+    ),
+    ZhidaSensorDescription(
+        key="shared_month_count",
+        translation_key="shared_month_count",
+        icon="mdi:counter",
+        native_unit_of_measurement="次",
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=lambda coordinator: coordinator.shared_month_count,
+    ),
 )
 
 
@@ -105,4 +135,13 @@ class ZhidaSensor(CoordinatorEntity[ZhidaCoordinator], SensorEntity):
             "energy_kwh": coordinator.energy,
             "soc": coordinator.soc,
             "updated_at": coordinator.updated_at,
+            "share_status": coordinator.share_status_code,
+            "share_status_name": coordinator.share_status_name,
+            "share_enabled": coordinator.share_enabled,
+            "share_month": coordinator.h5_month,
+            "shared_month_energy": coordinator.shared_month_energy,
+            "shared_month_fee": coordinator.shared_month_fee,
+            "shared_month_count": coordinator.shared_month_count,
+            "shared_month_duration_min": coordinator.shared_month_duration_min,
+            "shared_month_last_day": coordinator.shared_month_last_day,
         }

@@ -18,6 +18,7 @@ from .const import (
     CHARGE_TYPE_FULL,
     CHARGE_TYPE_TIME_END,
     DEFAULT_CORP_NO,
+    H5_API_BASE_URL,
     REPEAT_TO_CODE,
 )
 
@@ -204,6 +205,7 @@ class ZhidaApi:
         auth: bool = True,
         retry: bool = True,
         timeout: int = API_TIMEOUT,
+        base_url: str = API_BASE_URL,
     ) -> tuple[int, dict[str, Any]]:
         if auth:
             await self._ensure_token()
@@ -211,7 +213,7 @@ class ZhidaApi:
         headers = self._headers(auth=auth)
         try:
             async with self._session.post(
-                f"{API_BASE_URL}{path}",
+                f"{base_url}{path}",
                 json=body,
                 headers=headers,
                 timeout=aiohttp.ClientTimeout(total=timeout),
@@ -240,7 +242,12 @@ class ZhidaApi:
                     ):
                         await self.async_login()
                         return await self._raw_request(
-                            path, body, auth=auth, retry=False, timeout=timeout
+                            path,
+                            body,
+                            auth=auth,
+                            retry=False,
+                            timeout=timeout,
+                            base_url=base_url,
                         )
                     raise ZhidaError(message)
 
@@ -370,3 +377,35 @@ class ZhidaApi:
         if note:
             raise ZhidaError(note)
         raise ZhidaError("The reservation change was not persisted by the server")
+
+    async def async_get_h5_pile(self) -> dict[str, Any]:
+        """Fetch the 桩到家 H5 view of this charger using the shared token."""
+        _, payload = await self._raw_request(
+            "/api/d1/aliMiniPro/custpile/page",
+            {"corpNo": self.corp_no, "pageSize": "100", "pageNum": "0"},
+            base_url=H5_API_BASE_URL,
+        )
+        data = self._unwrap(payload) or {}
+        content = data.get("content") if isinstance(data, dict) else data
+        if not isinstance(content, list):
+            return {}
+        for item in content:
+            if isinstance(item, dict) and str(item.get("pileCode")) == str(self.pile_code):
+                return item
+        return {}
+
+    async def async_get_h5_share_stats(self, month: str) -> list[dict[str, Any]]:
+        """Fetch monthly sharing statistics from the 桩到家 H5 API."""
+        _, payload = await self._raw_request(
+            "/api/d1/aliMiniPro/pileShare/stats",
+            {
+                "masterPhone": self.phone,
+                "chargeMonth": month,
+                "pileCode": self.pile_code,
+            },
+            base_url=H5_API_BASE_URL,
+        )
+        data = self._unwrap(payload)
+        if not isinstance(data, list):
+            return []
+        return [item for item in data if isinstance(item, dict)]

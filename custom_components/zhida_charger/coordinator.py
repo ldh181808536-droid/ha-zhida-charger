@@ -8,11 +8,18 @@ from typing import Any
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 
 from .api import ZhidaApi, ZhidaError, ZhidaAuthError
 from .const import CODE_TO_REPEAT, DEFAULT_SCAN_INTERVAL, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
+
+SHARE_STATUS_NAMES = {
+    "01": "未共享",
+    "02": "共享中",
+    "03": "临时下线",
+}
 
 
 class ZhidaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -27,14 +34,33 @@ class ZhidaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         self.api = api
         self.pile_name = name
+        self._h5_pile: dict[str, Any] = {}
+        self._h5_stats: list[dict[str, Any]] = []
+        self._h5_month: str = ""
 
     async def _async_update_data(self) -> dict[str, Any]:
         try:
-            return await self.api.async_get_pile()
+            data = await self.api.async_get_pile()
         except ZhidaAuthError as err:
             raise UpdateFailed(f"Authentication with Zhida cloud failed: {err}") from err
         except ZhidaError as err:
             raise UpdateFailed(f"Unable to update Zhida charger: {err}") from err
+
+        # The 桩到家 H5 endpoints are a supplementary data source. They reuse the
+        # same API client and token as the main charger API, so no second login
+        # can invalidate the integration's session. A failure here must not make
+        # the existing charger entities unavailable.
+        try:
+            pile = await self.api.async_get_h5_pile()
+            month = dt_util.now().strftime("%Y-%m")
+            stats = await self.api.async_get_h5_share_stats(month)
+            self._h5_pile = pile
+            self._h5_stats = stats
+            self._h5_month = month
+        except Exception as err:  # noqa: BLE001 - optional enrichment only
+            _LOGGER.warning("Unable to refresh 桩到家 H5 data: %s", err)
+
+        return data
 
     @property
     def raw(self) -> dict[str, Any]:
@@ -119,6 +145,50 @@ class ZhidaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def updated_at(self) -> str | None:
         value = self.raw.get("updateDate")
         return str(value) if value else None
+
+    @property
+    def share_status_code(self) -> str:
+        return str(self._h5_pile.get("shareStatus") or "")
+
+    @property
+    def share_status_name(self) -> str:
+        code = self.share_status_code
+        if code:
+            return SHARE_STATUS_NAMES.get(code, code)
+        return "未知"
+
+    @property
+    def share_enabled(self) -> bool:
+        return bool(self._h5_pile.get("isSharePile"))
+
+    @property
+    def h5_month(self) -> str:
+        return self._h5_month
+
+    @property
+    def shared_month_energy(self) -> float:
+        return round(sum(_as_float(item.get("chargeVal")) or 0.0 for item in self._h5_stats), 3)
+
+    @property
+    def shared_month_fee(self) -> float:
+        return round(sum(_as_float(item.get("actPayFee")) or 0.0 for item in self._h5_stats), 2)
+
+    @property
+    def shared_month_count(self) -> int:
+        return sum(int(_as_float(item.get("count")) or 0) for item in self._h5_stats)
+
+    @property
+    def shared_month_duration_min(self) -> int:
+        return sum(int(_as_float(item.get("chargelong")) or 0) for item in self._h5_stats)
+
+    @property
+    def shared_month_last_day(self) -> str | None:
+        days = sorted(
+            str(item.get("chargeDay"))
+            for item in self._h5_stats
+            if item.get("chargeDay")
+        )
+        return days[-1] if days else None
 
     async def async_start_charging(self) -> None:
         await self.api.async_start_charging()

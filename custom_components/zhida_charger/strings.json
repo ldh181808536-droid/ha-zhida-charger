@@ -35,6 +35,18 @@
       },
       "soc": {
         "name": "车端电量"
+      },
+      "share_status": {
+        "name": "共享状态"
+      },
+      "shared_month_energy": {
+        "name": "本月共享电量"
+      },
+      "shared_month_fee": {
+        "name": "本月共享收益"
+      },
+      "shared_month_count": {
+        "name": "本月共享次数"
       }
     },
     "switch": {

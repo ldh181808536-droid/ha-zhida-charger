@@ -17,6 +17,7 @@ DEFAULT_NAME: Final = "Zhida Charger"
 DEFAULT_SCAN_INTERVAL: Final = 60
 
 API_BASE_URL: Final = "http://iot.shzhida.com:6771"
+H5_API_BASE_URL: Final = "https://ehome.shzhida.com"
 API_TIMEOUT: Final = 15
 
 # Application-level company code used by the official mobile app.
