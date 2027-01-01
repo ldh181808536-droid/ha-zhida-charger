@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import random
 from datetime import timedelta
 from typing import Any
 
@@ -30,7 +31,7 @@ class ZhidaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             hass,
             _LOGGER,
             name=f"{DOMAIN}_{name}",
-            update_interval=timedelta(seconds=DEFAULT_SCAN_INTERVAL),
+            update_interval=self._random_interval(),
         )
         self.api = api
         self.pile_name = name
@@ -38,7 +39,14 @@ class ZhidaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._h5_stats: list[dict[str, Any]] = []
         self._h5_month: str = ""
 
+    @staticmethod
+    def _random_interval() -> timedelta:
+        """在基准间隔的 70%~160% 之间随机取值，避免固定频率轮询云端。"""
+        base = DEFAULT_SCAN_INTERVAL
+        return timedelta(seconds=random.randint(int(base * 0.7), int(base * 1.6)))
+
     async def _async_update_data(self) -> dict[str, Any]:
+        self.update_interval = self._random_interval()
         try:
             data = await self.api.async_get_pile()
         except ZhidaAuthError as err:
