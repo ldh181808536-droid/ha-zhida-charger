@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import random
+import time
 from datetime import timedelta
 from typing import Any
 
@@ -12,7 +13,16 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 
 from .api import ZhidaApi, ZhidaError, ZhidaAuthError
-from .const import CODE_TO_REPEAT, DEFAULT_SCAN_INTERVAL, DOMAIN
+from .const import (
+    CHARGING_SCAN_RANGE_SECONDS,
+    CODE_TO_REPEAT,
+    DEFAULT_SCAN_INTERVAL,
+    DOMAIN,
+    FAST_POLL_DURATION_SECONDS,
+    FAST_POLL_INTERVAL_SECONDS,
+    IDLE_SCAN_RANGE_MINUTES,
+)
+from .poll_guard import PollGuard, is_poll_blocked
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -31,27 +41,83 @@ class ZhidaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             hass,
             _LOGGER,
             name=f"{DOMAIN}_{name}",
-            update_interval=self._random_interval(),
+            update_interval=self._idle_interval(),
         )
         self.api = api
         self.pile_name = name
         self._h5_pile: dict[str, Any] = {}
         self._h5_stats: list[dict[str, Any]] = []
         self._h5_month: str = ""
+        self._fast_until: float = 0.0
+        self._poll_guard = PollGuard(hass, f"{DOMAIN}_{name}", name or "挚达充电桩")
 
     @staticmethod
-    def _random_interval() -> timedelta:
-        """在基准间隔的 70%~160% 之间随机取值，避免固定频率轮询云端。"""
-        base = DEFAULT_SCAN_INTERVAL
-        return timedelta(seconds=random.randint(int(base * 0.7), int(base * 1.6)))
+    def _idle_interval() -> timedelta:
+        """空闲时 45~75 分钟随机。"""
+        low, high = IDLE_SCAN_RANGE_MINUTES
+        return timedelta(minutes=random.randint(low, high))
+
+    @staticmethod
+    def _charging_interval() -> timedelta:
+        """充电中 30~60 秒随机。"""
+        low, high = CHARGING_SCAN_RANGE_SECONDS
+        return timedelta(seconds=random.randint(low, high))
+
+    @staticmethod
+    def _is_charging_data(data: dict[str, Any]) -> bool:
+        text = " ".join(
+            str(data.get(key) or "")
+            for key in ("pileStatusDetailName", "pileStatusName", "workStatusName")
+        )
+        if any(word in text for word in ("未充电", "停止充电", "已停止")):
+            return False
+        return any(word in text for word in ("充电中", "正在充电", "充电状态"))
+
+    def _start_fast_poll(self) -> None:
+        """控制后短时 2 秒快轮，随后自动回到正常区间。"""
+        if self._poll_guard.paused:
+            return
+        self._fast_until = time.monotonic() + FAST_POLL_DURATION_SECONDS
+        self.update_interval = timedelta(seconds=FAST_POLL_INTERVAL_SECONDS)
+
+    async def _async_pause_poll(self, reason: Any) -> None:
+        """拒绝/黑名单时停止自动轮询并推送告警。"""
+        self._fast_until = 0.0
+        self.update_interval = None
+        await self._poll_guard.async_pause(reason)
+
+    async def async_manual_refresh(self) -> None:
+        """手动刷新：恢复轮询后再拉取一次。"""
+        self._fast_until = 0.0
+        self._poll_guard.reset()
+        self.update_interval = self._idle_interval()
+        await self.async_refresh()
+
+    def _apply_next_interval(self, data: dict[str, Any] | None) -> None:
+        if self._poll_guard.paused:
+            self.update_interval = None
+            return
+        if time.monotonic() < self._fast_until:
+            self.update_interval = timedelta(seconds=FAST_POLL_INTERVAL_SECONDS)
+        elif data is not None and self._is_charging_data(data):
+            self.update_interval = self._charging_interval()
+        else:
+            self.update_interval = self._idle_interval()
 
     async def _async_update_data(self) -> dict[str, Any]:
-        self.update_interval = self._random_interval()
+        if time.monotonic() >= self._fast_until and not self._poll_guard.paused:
+            self.update_interval = self._idle_interval()
         try:
             data = await self.api.async_get_pile()
         except ZhidaAuthError as err:
+            if is_poll_blocked(err):
+                await self._async_pause_poll(err)
+                raise UpdateFailed(f"挚达充电桩轮询已暂停: {err}") from err
             raise UpdateFailed(f"Authentication with Zhida cloud failed: {err}") from err
         except ZhidaError as err:
+            if is_poll_blocked(err):
+                await self._async_pause_poll(err)
+                raise UpdateFailed(f"挚达充电桩轮询已暂停: {err}") from err
             raise UpdateFailed(f"Unable to update Zhida charger: {err}") from err
 
         # The 桩到家 H5 endpoints are a supplementary data source. They reuse the
@@ -66,8 +132,14 @@ class ZhidaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._h5_stats = stats
             self._h5_month = month
         except Exception as err:  # noqa: BLE001 - optional enrichment only
+            if is_poll_blocked(err):
+                await self._async_pause_poll(err)
+                raise UpdateFailed(f"挚达充电桩轮询已暂停: {err}") from err
             _LOGGER.warning("Unable to refresh 桩到家 H5 data: %s", err)
 
+        if self._poll_guard.paused:
+            self._poll_guard.reset()
+        self._apply_next_interval(data)
         return data
 
     @property
@@ -200,10 +272,12 @@ class ZhidaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def async_start_charging(self) -> None:
         await self.api.async_start_charging()
+        self._start_fast_poll()
         await self.async_refresh()
 
     async def async_stop_charging(self) -> None:
         await self.api.async_stop_charging()
+        self._start_fast_poll()
         await self.async_refresh()
 
     async def async_update_schedule(
@@ -226,6 +300,7 @@ class ZhidaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             repeat=repeat_value,
             charge_now=charge_now,
         )
+        self._start_fast_poll()
         await self.async_refresh()
         return note
 

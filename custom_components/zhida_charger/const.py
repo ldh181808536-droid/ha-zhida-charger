@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Final
 
 DOMAIN: Final = "zhida_charger"
-PLATFORMS: Final = ["sensor", "switch", "select", "time"]
+PLATFORMS: Final = ["sensor", "switch", "select", "time", "button"]
 
 CONF_PHONE: Final = "phone"
 CONF_PASSWORD: Final = "password"
@@ -14,7 +14,11 @@ CONF_PILE_CODE: Final = "pile_code"
 CONF_PILE_NAME: Final = "pile_name"
 
 DEFAULT_NAME: Final = "Zhida Charger"
-DEFAULT_SCAN_INTERVAL: Final = 60
+DEFAULT_SCAN_INTERVAL: Final = 60  # 兼容旧配置字段，实际用下方随机区间
+IDLE_SCAN_RANGE_MINUTES: Final = (45, 75)  # 空闲约 1 小时一次
+CHARGING_SCAN_RANGE_SECONDS: Final = (30, 60)  # 充电中 30~60 秒
+FAST_POLL_INTERVAL_SECONDS: Final = 2
+FAST_POLL_DURATION_SECONDS: Final = 45
 
 API_BASE_URL: Final = "http://iot.shzhida.com:6771"
 H5_API_BASE_URL: Final = "https://ehome.shzhida.com"
