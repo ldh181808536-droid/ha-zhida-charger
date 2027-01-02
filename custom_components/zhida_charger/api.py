@@ -366,6 +366,10 @@ class ZhidaApi:
             self._unwrap(payload)
         except ZhidaError as err:
             note = str(err)
+        else:
+            # 接口已受理即视为成功，不等待云端回读校验；云端快照可能滞后，
+            # 立刻读回会把已受理的命令误判成失败并导致卡片闪回。
+            return None
 
         latest = await self.async_get_pile()
         reservation_on = str(latest.get("onOff") or "").upper() == "ON"
