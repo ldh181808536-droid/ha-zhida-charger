@@ -20,6 +20,11 @@ CHARGING_SCAN_RANGE_SECONDS: Final = (30, 60)  # 充电中 30~60 秒
 FAST_POLL_INTERVAL_SECONDS: Final = 2
 FAST_POLL_DURATION_SECONDS: Final = 45
 
+# 控制受理后云端回报可能滞后：这段时间内保持乐观值，避免卡片闪回。
+SETTLE_HOLD_SECONDS: Final = 8.0
+SETTLE_TTL_SECONDS: Final = 60.0
+SETTLE_MISMATCHES: Final = 2
+
 API_BASE_URL: Final = "http://iot.shzhida.com:6771"
 H5_API_BASE_URL: Final = "https://ehome.shzhida.com"
 API_TIMEOUT: Final = 15
