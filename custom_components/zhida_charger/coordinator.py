@@ -14,6 +14,8 @@ from homeassistant.util import dt as dt_util
 
 from .api import ZhidaApi, ZhidaError, ZhidaAuthError
 from .const import (
+    CHARGE_TYPE_FULL,
+    CHARGE_TYPE_TIME_END,
     CHARGING_SCAN_RANGE_SECONDS,
     CODE_TO_REPEAT,
     DEFAULT_SCAN_INTERVAL,
@@ -21,6 +23,10 @@ from .const import (
     FAST_POLL_DURATION_SECONDS,
     FAST_POLL_INTERVAL_SECONDS,
     IDLE_SCAN_RANGE_MINUTES,
+    REPEAT_TO_CODE,
+    SETTLE_HOLD_SECONDS,
+    SETTLE_MISMATCHES,
+    SETTLE_TTL_SECONDS,
 )
 from .poll_guard import PollGuard, is_poll_blocked
 
@@ -50,6 +56,8 @@ class ZhidaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._h5_month: str = ""
         self._fast_until: float = 0.0
         self._poll_guard = PollGuard(hass, f"{DOMAIN}_{name}", name or "挚达充电桩")
+        # field -> (期望值, hold 截止, TTL 截止, 连续不符次数)
+        self._expected: dict[str, tuple[Any, float, float, int]] = {}
 
     @staticmethod
     def _idle_interval() -> timedelta:
@@ -79,6 +87,97 @@ class ZhidaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         self._fast_until = time.monotonic() + FAST_POLL_DURATION_SECONDS
         self.update_interval = timedelta(seconds=FAST_POLL_INTERVAL_SECONDS)
+        # update_interval 的 setter 不会重排已经注册的定时器，
+        # 必须显式重排，否则快轮要等旧的长轮询定时器到期才生效。
+        self._schedule_refresh()
+
+    @staticmethod
+    def _norm_time(value: Any) -> str:
+        text = str(value or "").strip()
+        if len(text) >= 5 and ":" in text:
+            text = text[:5]
+        return "00:00" if text in ("", "24:00") else text
+
+    def _matches_expected(self, key: str, wanted: Any, data: dict[str, Any]) -> bool:
+        if key == "charging":
+            return bool(self._is_charging_data(data)) == bool(wanted)
+        actual = data.get(key)
+        if key in ("startChargeTime", "endChargeTime"):
+            return self._norm_time(actual) == self._norm_time(wanted)
+        if key == "onOff":
+            return str(actual or "").upper() == str(wanted or "").upper()
+        return str(actual) == str(wanted)
+
+    def _write_expected(self, key: str, wanted: Any, data: dict[str, Any]) -> None:
+        if key == "charging":
+            status = "充电中" if wanted else "未充电"
+            data["pileStatusDetailName"] = status
+            data["pileStatusName"] = status
+            data["workStatusName"] = status
+        else:
+            data[key] = wanted
+
+    def _apply_expected(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Keep accepted control values until the cloud reports them.
+
+        控制后立刻刷新经常拿到控制前的旧快照，直接写回会让卡片
+        “变新值→闪回旧值→再变新值”。hold 窗口内保持乐观值，
+        之后连续多次相反才认定设备未执行。
+        """
+        updated = dict(data or {})
+        if not self._expected:
+            return updated
+        now = time.monotonic()
+        for key, (wanted, hold_until, expiry, mismatches) in list(self._expected.items()):
+            if self._matches_expected(key, wanted, updated):
+                self._expected.pop(key, None)
+                continue
+            if now >= expiry:
+                self._expected.pop(key, None)
+                continue
+            if now < hold_until:
+                self._write_expected(key, wanted, updated)
+                continue
+            mismatches += 1
+            if mismatches < SETTLE_MISMATCHES:
+                self._write_expected(key, wanted, updated)
+                self._expected[key] = (wanted, hold_until, expiry, mismatches)
+            else:
+                self._expected.pop(key, None)
+        if not self._expected and self._fast_until:
+            # 已确认后不再继续 2 秒快轮，下一次自动回到充电/空闲间隔。
+            self._fast_until = 0.0
+        return updated
+
+    def _record_expected(self, updates: dict[str, Any]) -> None:
+        now = time.monotonic()
+        for key, wanted in updates.items():
+            self._expected[key] = (
+                wanted,
+                now + SETTLE_HOLD_SECONDS,
+                now + SETTLE_TTL_SECONDS,
+                0,
+            )
+
+    def _publish_optimistic(self, updates: dict[str, Any]) -> dict[str, Any] | None:
+        previous = self.data
+        if previous is None:
+            return None
+        updated = dict(previous)
+        for key, wanted in updates.items():
+            self._write_expected(key, wanted, updated)
+        self.async_set_updated_data(updated)
+        return previous
+
+    def _restore_optimistic(
+        self,
+        previous: dict[str, Any] | None,
+        keys: tuple[str, ...],
+    ) -> None:
+        for key in keys:
+            self._expected.pop(key, None)
+        if previous is not None:
+            self.async_set_updated_data(previous)
 
     async def _async_pause_poll(self, reason: Any) -> None:
         """拒绝/黑名单时停止自动轮询并推送告警。"""
@@ -139,6 +238,7 @@ class ZhidaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         if self._poll_guard.paused:
             self._poll_guard.reset()
+        data = self._apply_expected(data)
         self._apply_next_interval(data)
         return data
 
@@ -271,14 +371,26 @@ class ZhidaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return days[-1] if days else None
 
     async def async_start_charging(self) -> None:
-        await self.api.async_start_charging()
+        updates = {"charging": True}
+        self._record_expected(updates)
+        previous = self._publish_optimistic(updates)
+        try:
+            await self.api.async_start_charging()
+        except Exception:
+            self._restore_optimistic(previous, tuple(updates))
+            raise
         self._start_fast_poll()
-        await self.async_refresh()
 
     async def async_stop_charging(self) -> None:
-        await self.api.async_stop_charging()
+        updates = {"charging": False}
+        self._record_expected(updates)
+        previous = self._publish_optimistic(updates)
+        try:
+            await self.api.async_stop_charging()
+        except Exception:
+            self._restore_optimistic(previous, tuple(updates))
+            raise
         self._start_fast_poll()
-        await self.async_refresh()
 
     async def async_update_schedule(
         self,
@@ -291,17 +403,33 @@ class ZhidaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     ) -> str | None:
         start = start_time or self.start_time or "22:00"
         end = end_time if end_time is not None else (self.end_time or "08:00")
+        end_value = "00:00" if end in ("", "24:00") else end
         turned_on = self.reservation_on if enabled is None else enabled
         repeat_value = repeat or self.repeat or "daily"
-        note = await self.api.async_set_schedule(
-            start_time=start,
-            end_time=end,
-            enabled=turned_on,
-            repeat=repeat_value,
-            charge_now=charge_now,
-        )
+        repeat_code = REPEAT_TO_CODE.get(str(repeat_value), "11")
+        updates = {
+            "startChargeTime": start,
+            "endChargeTime": end_value,
+            "onOff": "ON" if turned_on else "OFF",
+            "repeatTypeCode": repeat_code,
+            "chargeTypeCode": (
+                CHARGE_TYPE_FULL if end_value == "00:00" else CHARGE_TYPE_TIME_END
+            ),
+        }
+        self._record_expected(updates)
+        previous = self._publish_optimistic(updates)
+        try:
+            note = await self.api.async_set_schedule(
+                start_time=start,
+                end_time=end_value,
+                enabled=turned_on,
+                repeat=repeat_value,
+                charge_now=charge_now,
+            )
+        except Exception:
+            self._restore_optimistic(previous, tuple(updates))
+            raise
         self._start_fast_poll()
-        await self.async_refresh()
         return note
 
 
